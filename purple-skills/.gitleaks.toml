@@ -1,0 +1,183 @@
+# Purple Skills — configuração do gitleaks (varredura de segredos no CI).
+#
+# As regras padrão reconhecem formatos de token conhecidos (AWS, GitHub,
+# Stripe…). Os segredos deste projeto não têm formato reconhecível:
+# ADMIN_PASSWORD é uma senha qualquer e MCP_ADMIN_TOKEN é texto livre — um
+# `git add -f .env` passaria batido só com as regras padrão. As regras abaixo
+# cobrem as variáveis que dão controle do catálogo, o segredo do SSO, as chaves
+# do provedor de embeddings (a da Voyage não tem prefixo reconhecível) e as URLs
+# com credencial embutida. A lista tem de acompanhar o `.env.example`: variável
+# de segredo nova lá pede entrada aqui.
+
+[extend]
+useDefault = true
+
+# --------------------------------------------------------------------------
+# Valores que não são segredo. O allowlist é por *valor*, não por caminho de
+# arquivo: um segredo de verdade colado no .env.example continua sendo
+# apontado.
+#
+# - Interpolação, ancorada no fim como os placeholders abaixo e pelo mesmo
+#   motivo: só as formas que comprovadamente não carregam valor. Era `^\$\{`
+#   solto, e `${VAR:-senha de verdade}` passava só por começar com `${` — a
+#   edição de um caractere que se faz para "funcionar sem .env" (`065`).
+#   - `${VAR}` e `${objeto.campo}`: referência pura, do compose ou de um
+#     template literal num log. A classe não aceita `:`, `-`, `?`, `=` nem `+`:
+#     nenhum operador que traga valor embutido cabe ali.
+#   - `${VAR:-}`: valor padrão **vazio**. Com qualquer coisa entre o `-` e o
+#     `}` deixa de casar e é apontado.
+#   - `${VAR:?mensagem}`: a captura para no primeiro espaço, e o `:?` obriga a
+#     variável a vir de fora — o texto é mensagem de erro, nunca vira valor.
+#   - `-}` sozinho: a chave YAML não está na regra, o casamento caiu no nome de
+#     *dentro* das chaves e o valor capturado é o resto. Com valor padrão
+#     embutido o resto é `-valor}`, que não casa aqui. A mesma situação com
+#     `:?` captura `?defina` e é apontada de propósito: o remédio é pôr a chave
+#     na regra, como `PGPASSWORD` — dispensar todo valor que comece por `?`
+#     calaria senha de verdade.
+#   - `$(comando`: substituição de comando em exemplo de documentação (gerar o
+#     token com `openssl rand`, no README); a captura para no primeiro espaço.
+#   Não há mais dispensa pela *linha*: ela valia para todas as regras, inclusive
+#   as padrão, e calava um token de verdade em qualquer linha que só
+#   mencionasse `${VAR:-`.
+# - `CHANGE_ME` e afins: placeholders do .env.example. Ancorados no fim de
+#   propósito, para casar o valor **inteiro**: sem o `$`, uma senha de verdade
+#   como `Exemplo2024!` seria silenciada só por começar com "exemplo". É a mesma
+#   lista, com a mesma âncora, do `PLACEHOLDERS` de `packages/shared/src/secrets.ts`
+#   — o que a varredura dispensa por não ser segredo é o que o boot recusa.
+# - `postgres`: senha padrão do Postgres em exemplo de DSN local.
+# - `undefined`: um teste que passa a variável ausente para uma função — a
+#   regra não filtra por entropia, então `MCP_PUBLIC_KEY: undefined` num
+#   `*.test.ts` casa como se "undefined" fosse o segredo.
+# --------------------------------------------------------------------------
+[[allowlists]]
+description = "Placeholders, interpolação do compose e DSN local de exemplo"
+regexTarget = "secret"
+regexes = [
+  '''^\$\{[A-Za-z0-9_.]+\}$''',
+  '''^\$\{[A-Za-z0-9_]+:-\}$''',
+  '''^\$\{[A-Za-z0-9_]+:\?[^}]*\}?$''',
+  '''^-\}$''',
+  '''^\$\([A-Za-z0-9_]+$''',
+  '''^(?i)(CHANGE_ME|CHANGEME|REDACTED|PLACEHOLDER|EXEMPLO|EXAMPLE|TODO|xxx+|undefined)$''',
+  '''^postgres$''',
+]
+
+# --------------------------------------------------------------------------
+# O commit inicial publicou o .env.example com valores preenchidos em vez de
+# placeholders. O `7fd36ca` já os trocou por CHANGE_ME, mas eles continuam no
+# histórico e fariam a varredura falhar para sempre — daí a exceção, fechada
+# no commit E no arquivo (`condition = "AND"`), de modo que qualquer outro
+# segredo do mesmo commit continua sendo apontado.
+#
+# São credenciais do ambiente de testes do mantenedor, não do projeto
+# publicado — ver `docs/02-architecture-decisions.md` §7.5. Nenhum valor deste
+# repositório, atual ou histórico, serve de padrão para uma instalação: quem
+# implanta gera os próprios segredos.
+# --------------------------------------------------------------------------
+[[allowlists]]
+description = ".env.example de a01fdaf — histórico imutável; valores do ambiente de testes (docs §7.5)"
+condition = "AND"
+commits = ["a01fdaf4d1b7b941ad9ee75761daeb293cdfcfe3"]
+paths = ['''^\.env\.example$''']
+
+# O mesmo commit inicial trazia, no docker-compose.yml, a senha do banco com
+# valor padrão embutido — `postgres`, o mesmo valor que o allowlist do topo já
+# dispensa por extenso —, solto e dentro do DSN. O `7fd36ca` trocou pela forma
+# `:?`, que obriga a variável a vir de fora. O que ficou no histórico passava
+# só por começar com `${` e, com a dispensa ancorada (`065`), voltaria a ser
+# apontado para sempre. Mesma forma da exceção acima: fechada no commit E no
+# arquivo.
+[[allowlists]]
+description = "docker-compose.yml de a01fdaf — histórico imutável; senha do banco com padrão embutido `postgres`"
+condition = "AND"
+commits = ["a01fdaf4d1b7b941ad9ee75761daeb293cdfcfe3"]
+paths = ['''^docker-compose\.yml$''']
+
+# O `b317e0f` trouxe um texto de ajuda do painel em que o nome da variável da
+# senha de bootstrap vinha seguido de dois-pontos e da palavra "saia", que a
+# regra abaixo lê como a senha. Não é segredo; o texto já foi reescrito, mas o
+# commit fica no histórico. Mesma forma da exceção acima: fechada no commit E
+# no arquivo.
+[[allowlists]]
+description = "Layout.tsx de b317e0f — texto de ajuda que menciona ADMIN_PASSWORD, sem valor"
+condition = "AND"
+commits = ["b317e0faf2901a1b982a1d6e604ff6a7cd4ab724"]
+paths = ['''^apps/admin/web/src/components/shell/Layout\.tsx$''']
+
+# O `94bd13a` (`chore: 1.0.0-beta.23`) trouxe o teste "a chave mascarada não sai
+# na mensagem do erro", de `packages/rag/src/openai.test.ts`, com um `apiKey`
+# escrito por extenso no formato de chave de projeto da OpenAI. Não é segredo, e
+# o que sustenta isso foi conferido, não presumido:
+#   - tem 48 caracteres (`sk-proj-` e 40), e as chaves de projeto que a OpenAI
+#     emite têm mais de 150 — o formato **não autentica**;
+#   - não traz o marcador `T3BlbkFJ` (base64 de "OpenAI") que as emitidas têm;
+#   - não é igual a nenhuma credencial do `.env` nem do ambiente do mantenedor;
+#   - no teste ele é **inerte**: o provedor ecoa a chave já mascarada, e quem a
+#     tira da mensagem é a máscara de `ocultarChave` (`packages/rag/src/http.ts`),
+#     não o valor literal.
+# O que **não** foi feito: testá-lo contra a API — ele não sai desta máquina.
+#
+# O commit fica no histórico e faria a varredura falhar para sempre (o CI ficou
+# vermelho da beta.23 em diante, por este único achado). Mesma forma das exceções
+# acima, e mais estreita: fechada no commit, no arquivo **e no formato do valor**
+# — 40 caracteres depois de `sk-proj-` —, então uma chave de outro tamanho colada
+# no mesmo arquivo, no mesmo commit, continua sendo apontada.
+#
+# O teste em si deixou de carregar o valor por extenso (agora ele o monta em
+# código, como a máscara ao lado), justamente para que mexer naquela linha não
+# reabra o achado num commit novo: esta exceção só cobre o `94bd13a`.
+[[allowlists]]
+description = "openai.test.ts de 94bd13a — chave de fixture de 48 caracteres, formato que a OpenAI não emite"
+condition = "AND"
+commits = ["94bd13ab3db825148a04da7be5455d78f749c639"]
+paths = ['''^packages/rag/src/openai\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''^sk-proj-[A-Za-z0-9_-]{40}$''']
+
+# `PGPASSWORD` e o prefixo `MCP_` do token do inspector não são variáveis do
+# `.env.example`: são os nomes com que o compose entrega ao container a senha do
+# banco e o token do inspector. Entram para que o casamento comece na chave YAML
+# e capture a interpolação inteira — sem eles cai dentro das chaves e captura só
+# o resto — e porque é com esses nomes que alguém colaria o valor direto no
+# compose. `keywords` é pré-filtro: nome sem keyword não chega a rodar.
+[[rules]]
+id = "purple-skills-env-secret"
+description = "Segredo do Purple Skills com valor preenchido (.env commitado?)"
+regex = '''(?i)\b(ADMIN_PASSWORD|ADMIN_SESSION_SECRET|MCP_ADMIN_TOKEN|MCP_PUBLIC_KEY|POSTGRES_PASSWORD|PGPASSWORD|OIDC_CLIENT_SECRET|(?:MCP_)?INSPECTOR_API_TOKEN)\s*[:=]\s*["']?([^\s"'#]+)'''
+secretGroup = 2
+keywords = [
+  "admin_password",
+  "admin_session_secret",
+  "mcp_admin_token",
+  "mcp_public_key",
+  "postgres_password",
+  "pgpassword",
+  "oidc_client_secret",
+  "inspector_api_token",
+]
+
+# As chaves do RAG ficam numa regra separada, com piso de tamanho, porque os
+# testes atribuem valores curtos de fixture (`RAG_GOOGLE_API_KEY: 'k'`) que a
+# regra acima apontaria como segredo. Nenhuma chave de provedor é tão curta:
+# 16 caracteres bastam para separar fixture de chave. Exceção por caminho de
+# teste não serve — o que se quer pegar é justamente a chave colada num teste.
+[[rules]]
+id = "purple-skills-rag-api-key"
+description = "Chave de API do provedor de embeddings com valor preenchido"
+regex = '''(?i)\b(RAG_(?:GOOGLE|OPENAI|VOYAGE)_API_KEY)\s*[:=]\s*["']?([^\s"'#]{16,})'''
+secretGroup = 2
+keywords = [
+  "rag_google_api_key",
+  "rag_openai_api_key",
+  "rag_voyage_api_key",
+]
+
+# Credencial embutida na URL. Cobre `DATABASE_URL` e `SMTP_URL`: exigir
+# `usuário:senha@` é mais estreito do que casar o valor de `SMTP_URL=`, que
+# apontaria um `smtp://localhost:1025` sem credencial nenhuma.
+[[rules]]
+id = "purple-skills-credential-url"
+description = "URL com credencial embutida (DATABASE_URL, SMTP_URL)"
+regex = '''(?i)(?:postgres(?:ql)?|smtps?)://[^\s:/@"']+:([^\s@"']+)@'''
+secretGroup = 1
+keywords = ["postgres://", "postgresql://", "smtp://", "smtps://"]

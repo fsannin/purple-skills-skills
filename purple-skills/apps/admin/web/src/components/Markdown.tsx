@@ -1,0 +1,31 @@
+import { useMemo } from 'react';
+import ReactMarkdown from 'react-markdown';
+import rehypeHighlight from 'rehype-highlight';
+import remarkGfm from 'remark-gfm';
+import { stripFrontmatter } from '../frontmatter.js';
+
+/**
+ * SKILL.md renderizado no frontend. HTML cru fica desativado (padrão do
+ * react-markdown), então conteúdo enviado pelo admin não injeta script.
+ */
+export function Markdown({ children }: { children: string }) {
+  const content = useMemo(() => stripFrontmatter(children), [children]);
+
+  return (
+    <div className="markdown">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
+        components={{
+          a: ({ href, children: inner }) => (
+            <a href={href} target={href?.startsWith('http') ? '_blank' : undefined} rel="noreferrer">
+              {inner}
+            </a>
+          ),
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+}

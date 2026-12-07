@@ -1,0 +1,4 @@
+interface:
+  display_name: "Grill Me"
+  short_description: "Stress-test a plan through a guided decision interview"
+  default_prompt: "Grill me on this plan until we have a shared, decision-ready design."

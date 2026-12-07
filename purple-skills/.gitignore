@@ -1,0 +1,32 @@
+node_modules/
+dist/
+dist-web/
+# Só o .env.example é versionado; qualquer outro .env* fica de fora
+# (.env.local, .env.production… não estavam cobertos). O `.env-*` cobre as
+# formas com hífen — .env-builder, .env-skills-langwizard e as que vierem —
+# em vez de listar cada arquivo do ambiente de testes uma a uma.
+.env
+.env.*
+.env-*
+!.env.example
+*.log
+.DS_Store
+coverage/
+tasks/
+hub.sh
+build.sh
+destroy.sh
+sync.sh
+run-rebuild.sh
+run-builder.sh
+run-local.sh
+run-prod.sh
+run-commit.sh
+run-mcp-inspector.sh
+docker-compose-builder.yml
+
+# Material de referência local (a página do LangWizard usada no redesign)
+tmp/
+
+# Servidores de smoke test do Claude Code (portas e banco descartáveis locais)
+.claude/launch.json

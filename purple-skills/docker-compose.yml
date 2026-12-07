@@ -1,0 +1,470 @@
+# Purple Skills — orquestração local completa.
+#
+#   docker compose run --rm migrate     # aplica database/schema/*.sql (uma vez)
+#   docker compose up -d                # sobe homepage, site, admin, os dois MCPs,
+#                                       # o indexador do RAG e o Inspector
+#   docker compose run --rm seed        # (opcional) popula skills de exemplo
+#
+# Em produção cada imagem também roda isolada, apontando para um Postgres
+# externo via DATABASE_URL.
+#
+# As imagens vêm do Docker Hub (tmsoftbrasil/purple-skills-<serviço>), na tag
+# de TAG (padrão `latest`). Se a tag não existir lá, o compose gera a imagem a
+# partir do código, como o `docker compose build` faz sempre.
+#
+# Os serviços `postgres`, `migrate` e `seed` NÃO moram aqui: são do agente DBA
+# e vêm de `database/docker-compose.yml` pelo `include` abaixo. Alterações no
+# banco (imagem, volume, schema, carga de exemplo) vão naquele arquivo.
+#
+# As portas são publicadas só no loopback por padrão. O Docker escreve regras
+# de iptables diretamente e um bind em 0.0.0.0 contorna o UFW na maioria das
+# instalações Debian/Ubuntu — expor o painel assim, sem perceber, é fácil
+# demais. Para alcançar os serviços de outra máquina (um servidor de testes
+# remoto, por exemplo), defina BIND_ADDR=0.0.0.0 no .env, cientes de que aí
+# eles ficam acessíveis para quem chegar na rede.
+#
+# Duas portas NÃO acompanham o BIND_ADDR. A do Postgres tem endereço próprio,
+# POSTGRES_BIND_ADDR (em database/docker-compose.yml, com o porquê): nenhum app
+# a usa, e ela fica no loopback mesmo com BIND_ADDR=0.0.0.0. E a do
+# mcp-inspector: ele sobe sem autenticação e, de dentro da rede `internal`,
+# alcança o mcp-admin. Por isso ele tem o seu próprio INSPECTOR_BIND_ADDR, que
+# fica no loopback mesmo quando o BIND_ADDR global é 0.0.0.0 — o botão de
+# "alcançar de fora" não arrasta a ferramenta sem senha.
+
+# `project_directory: .` faz os caminhos relativos do arquivo incluído (e o
+# `.env` lido pelo compose) resolverem a partir da raiz, e não de `database/`.
+include:
+  - path: database/docker-compose.yml
+    project_directory: .
+
+# O `.env` do compose serve para interpolar `${VAR}` NESTE arquivo; ele não
+# chega sozinho aos containers. Tudo o que a aplicação lê precisa estar listado
+# em `environment`, ou o ajuste do operador é ignorado em silêncio.
+x-app-env: &app-env
+  NODE_ENV: production
+  # Versão que os dois MCPs anunciam no handshake e que o painel mostra em
+  # Configurações. Vazia, os MCPs caem no valor compilado na imagem (hoje
+  # 1.0.0-beta.1, congelado) e o painel não mostra nada: preencha com a mesma
+  # versão de TAG, que é a resposta de "qual versão você está rodando?".
+  APP_VERSION: ${APP_VERSION:-}
+  # Campos separados em vez de DATABASE_URL: a senha não passa por parse de URL,
+  # então `/`, `?`, `#` e `%` funcionam sem percent-encoding. Os nomes e o
+  # significado destas cinco chaves são o contrato do DBA — ver database/README.md.
+  PGHOST: postgres
+  PGPORT: '5432'
+  PGUSER: ${POSTGRES_USER:-postgres}
+  PGPASSWORD: ${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env}
+  PGDATABASE: ${POSTGRES_DB:-purple_skills}
+  # Conexões simultâneas no pool de CADA app (padrão 10). Não é ajuste do
+  # servidor: quem a lê é o @purple-skills/db — ver database/README.md.
+  DB_POOL_MAX: ${DB_POOL_MAX:-}
+  SITE_BASE_URL: ${SITE_BASE_URL:-http://localhost:3000}
+  SITE_NAME: ${SITE_NAME:-Purple Skills}
+  # Em quais proxies confiar para X-Forwarded-*. Vazio = loopback + faixas privadas.
+  TRUST_PROXY: ${TRUST_PROXY:-}
+  # Defesa contra zip bomb. Valor inválido derruba o boot (não vira "sem limite").
+  ZIP_MAX_UNCOMPRESSED_BYTES: ${ZIP_MAX_UNCOMPRESSED_BYTES:-268435456}
+  ZIP_MAX_ENTRIES: ${ZIP_MAX_ENTRIES:-512}
+  # Tetos do pacote com VÁRIAS skills (docs/15-quarentena.md §10). Quem as usa
+  # para decidir alguma coisa é só o admin, que é quem importa pacote — mas elas
+  # ficam aqui, com as irmãs, e não no `environment` daquele serviço: o
+  # `@purple-skills/shared` as lê no carregamento do módulo (`archive.ts` e
+  # `bundle.ts`), e o `@purple-skills/db` arrasta esse barril para os CINCO
+  # serviços. Medido: com BUNDLE_MAX_ENTRIES=abc, `import '@purple-skills/db'`
+  # já morre com "BUNDLE_MAX_ENTRIES inválida". Listadas só no admin, os outros
+  # quatro cairiam por uma variável que o operador julgava não estar mandando
+  # para eles.
+  #
+  # Sem estas duas linhas as variáveis não chegavam a container nenhum (ver o
+  # comentário acima): os dois tetos ficavam travados no padrão e o ajuste do
+  # operador era ignorado em silêncio — inclusive o valor inválido, que o
+  # .env.example promete que derruba o boot.
+  BUNDLE_MAX_ENTRIES: ${BUNDLE_MAX_ENTRIES:-20000}
+  BUNDLE_MAX_SKILLS: ${BUNDLE_MAX_SKILLS:-200}
+  # Sessões MCP mantidas em memória.
+  MCP_MAX_SESSIONS: ${MCP_MAX_SESSIONS:-500}
+  MCP_SESSION_TTL_MS: ${MCP_SESSION_TTL_MS:-1800000}
+  # Teto POR CREDENCIAL, ao lado do global. Fica vazio de propósito: o padrão é
+  # um décimo de MCP_MAX_SESSIONS (nunca menos de 10), e um número fixo aqui
+  # mataria a derivação — os dois deixariam de subir juntos.
+  MCP_MAX_SESSIONS_PER_IDENTITY: ${MCP_MAX_SESSIONS_PER_IDENTITY:-}
+  # Intervalo da varredura que expira sessão parada (padrão 60000 ms).
+  MCP_SESSION_SWEEP_MS: ${MCP_SESSION_SWEEP_MS:-}
+  # Janela de "online" das sessões do MCP público: o painel conta com ela e o
+  # mcp-public agrupa o stateless por ela (docs/10-admin-canvas-e-sessoes.md).
+  MCP_SESSION_ONLINE_WINDOW_MS: ${MCP_SESSION_ONLINE_WINDOW_MS:-120000}
+
+# As credenciais dos três provedores de embedding, num lugar só: elas vão para
+# os MESMOS três serviços (indexer, mcp-public, site) e nunca para o admin.
+# Quem escolhe entre os drivers é o painel; deixar mais de uma chave no `.env`
+# é o que permite trocar de provedor sem recriar container. Ver docs/14-rag.md.
+x-rag-providers: &rag-providers
+  RAG_GOOGLE_API_KEY: ${RAG_GOOGLE_API_KEY:-}
+  RAG_GOOGLE_API_KEY_FILE: ${RAG_GOOGLE_API_KEY_FILE:-}
+  RAG_GOOGLE_BASE_URL: ${RAG_GOOGLE_BASE_URL:-}
+  RAG_OPENAI_API_KEY: ${RAG_OPENAI_API_KEY:-}
+  RAG_OPENAI_API_KEY_FILE: ${RAG_OPENAI_API_KEY_FILE:-}
+  RAG_OPENAI_BASE_URL: ${RAG_OPENAI_BASE_URL:-}
+  RAG_VOYAGE_API_KEY: ${RAG_VOYAGE_API_KEY:-}
+  RAG_VOYAGE_API_KEY_FILE: ${RAG_VOYAGE_API_KEY_FILE:-}
+  RAG_VOYAGE_BASE_URL: ${RAG_VOYAGE_BASE_URL:-}
+
+# Teto de memória por container, aplicado a site, admin, os dois MCPs e o
+# indexer. Sem ele, um consumo descontrolado num único serviço — vazamento,
+# defeito, ou um .zip forjado que escape das defesas de aplicação — consome a
+# memória do host e derruba TODOS os serviços, inclusive o Postgres. Com o teto,
+# quem morre é o container, e o `restart: unless-stopped` o levanta de novo.
+#
+# O valor não é chute. O pior import legítimo com os padrões mantém em memória,
+# ao mesmo tempo: o .zip recebido (ADMIN_MAX_UPLOAD_BYTES, 64 MB), os bytes
+# descomprimidos (ZIP_MAX_UNCOMPRESSED_BYTES, 256 MB) e a segunda cópia deles
+# como texto/Buffer nas linhas de `files` (outros ~256 MB) — na prática, um .zip
+# de 200 MB custou ~400 MB de RSS. Com o baseline do Node dá ~700 MB no pior
+# caso; 1,5 GB deixa folga para o atraso do GC e para um download montando .zip
+# ao mesmo tempo. Teto mais apertado que isso não protege nada: ele mata
+# importação legítima com OOM silencioso, que é pior que o problema.
+#
+# Aumentou ZIP_MAX_UNCOMPRESSED_BYTES ou ADMIN_MAX_UPLOAD_BYTES no .env? Suba
+# APP_MEM_LIMIT na mesma conta (~2 × o teto descomprimido + 200 MB).
+#
+# `mem_limit`/`memswap_limit` são os campos que o `docker compose up` aplica de
+# fato — é o mesmo par já usado pelo mcp-inspector. `deploy.resources.limits`
+# NÃO serve aqui: fora do Swarm o `deploy` é ignorado em silêncio e o arquivo
+# segue "válido", só sem limite nenhum. Igualar o swap ao teto é de propósito:
+# sem isso o container escapa pela área de troca e arrasta o host com ele.
+#
+# Sem teto de CPU: um serviço que gira em falso degrada o host, não o derruba, e
+# um `cpus` apertado atrasaria import, download e indexação legítimos.
+x-app-common: &app-common
+  restart: unless-stopped
+  mem_limit: ${APP_MEM_LIMIT:-1536m}
+  memswap_limit: ${APP_MEM_LIMIT:-1536m}
+  depends_on:
+    postgres:
+      condition: service_healthy
+  networks: [internal]
+
+services:
+  # A homepage é estática: não usa banco nenhum, então fica fora de
+  # `app-common` (nada de `depends_on: postgres`) e de `app-env`.
+  homepage:
+    container_name: purple-skills-homepage
+    hostname: homepage.intranet.br
+    restart: unless-stopped
+    # Fora do `app-common`, o teto também é próprio: a homepage não recebe
+    # upload, não descomprime nada e não fala com o banco, então 256 MB sobram
+    # para o Node servir arquivo estático.
+    mem_limit: ${HOMEPAGE_MEM_LIMIT:-256m}
+    memswap_limit: ${HOMEPAGE_MEM_LIMIT:-256m}
+    networks: [internal]
+    image: tmsoftbrasil/purple-skills-homepage:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/homepage/Dockerfile
+    environment:
+      NODE_ENV: production
+      PORT: 3004
+      TRUST_PROXY: ${TRUST_PROXY:-}
+    ports:
+      - '${BIND_ADDR:-127.0.0.1}:${HOMEPAGE_PORT:-3004}:3004'
+
+  site:
+    <<: *app-common
+    container_name: purple-skills-site
+    hostname: site.intranet.br
+    image: tmsoftbrasil/purple-skills-site:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/site/Dockerfile
+    environment:
+      <<: [*app-env, *rag-providers]
+      PORT: 3000
+      SITE_TAGLINE: ${SITE_TAGLINE:-}
+      # Origens aceitas na API pública (padrão `*`): uma origem, ou lista
+      # separada por vírgula, para a instalação que só deve ser lida de dentro.
+      SITE_CORS_ORIGIN: ${SITE_CORS_ORIGIN:-}
+      # Requisições por minuto por IP (padrão 240; `0` desliga, para quem já
+      # limita no proxy). /healthz e /assets/ ficam fora da conta.
+      SITE_RATE_LIMIT_MAX: ${SITE_RATE_LIMIT_MAX:-}
+      # Endereços mostrados na seção "Endereços de acesso" do catálogo.
+      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
+      MCP_ADMIN_URL: ${MCP_ADMIN_URL:-}
+      ADMIN_URL: ${ADMIN_URL:-}
+      # Busca semântica em /api/skills?q= — mesmas credenciais do mcp-public.
+      RAG_QUERY_TIMEOUT_MS: ${RAG_QUERY_TIMEOUT_MS:-}
+    ports:
+      - '${BIND_ADDR:-127.0.0.1}:${SITE_PORT:-3000}:3000'
+
+  admin:
+    <<: *app-common
+    container_name: purple-skills-admin
+    hostname: admin.intranet.br
+    image: tmsoftbrasil/purple-skills-admin:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+    environment:
+      <<: *app-env
+      PORT: 3001
+      # A senha de bootstrap cria o PRIMEIRO administrador e depois fica
+      # inerte; pode vir por arquivo (Docker secrets). Ver
+      # docs/05-accounts-and-roles.md §2.3.
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD_FILE: ${ADMIN_PASSWORD_FILE:-}
+      ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:-}
+      ADMIN_SESSION_SECRET_FILE: ${ADMIN_SESSION_SECRET_FILE:-}
+      ADMIN_SESSION_TTL: ${ADMIN_SESSION_TTL:-}
+      ADMIN_COOKIE_SECURE: ${ADMIN_COOKIE_SECURE:-}
+      ADMIN_ALLOWED_ORIGINS: ${ADMIN_ALLOWED_ORIGINS:-}
+      ADMIN_MAX_UPLOAD_BYTES: ${ADMIN_MAX_UPLOAD_BYTES:-}
+      # Base das URLs /virtual/<slug>/mcp mostradas no snippet de conexão de
+      # cada MCP virtual (docs/08-mcp-virtual.md). Vazio = o painel avisa.
+      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
+      # Endereço público do painel: base do redirect_uri do SSO e do link de
+      # redefinição de senha. Vazio = deduzido do Host da requisição.
+      ADMIN_PUBLIC_URL: ${ADMIN_PUBLIC_URL:-}
+      # Links externos da sidebar; vazio some do menu.
+      ADMIN_DOCS_URL: ${ADMIN_DOCS_URL:-}
+      ADMIN_SUPPORT_URL: ${ADMIN_SUPPORT_URL:-}
+      ADMIN_CHAT_URL: ${ADMIN_CHAT_URL:-}
+      # Marca do painel (nome e ícone); vazio = SITE_NAME e o chapéu padrão.
+      ADMIN_BRAND_NAME: ${ADMIN_BRAND_NAME:-}
+      ADMIN_BRAND_ICON_URL: ${ADMIN_BRAND_ICON_URL:-}
+      # Rate limiting do login (janela por IP + trava por conta).
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-}
+      LOGIN_LOCK_SECONDS: ${LOGIN_LOCK_SECONDS:-}
+      LOGIN_IP_MAX_ATTEMPTS: ${LOGIN_IP_MAX_ATTEMPTS:-}
+      LOGIN_IP_WINDOW_SECONDS: ${LOGIN_IP_WINDOW_SECONDS:-}
+      # Login por OIDC — opcional. Com ele ligado, OIDC_ALLOWED_DOMAINS é
+      # obrigatória: vazia, todo login por SSO é recusado, inclusive o de conta
+      # que já existe e já está vinculada (sobra o login local). SSO sem criar
+      # conta nova é OIDC_AUTO_PROVISION=false, com a allowlist preenchida.
+      # Semeadura da busca semântica: o admin grava estas duas no banco no
+      # primeiro boot e, dali em diante, quem manda é o painel — inclusive a
+      # escolha entre `google`, `openai` e `voyage`. As chaves das APIs NÃO vêm
+      # para cá: só o indexer e os dois que consultam as recebem.
+      RAG_DRIVER: ${RAG_DRIVER:-}
+      RAG_MODEL: ${RAG_MODEL:-}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_CLIENT_SECRET_FILE: ${OIDC_CLIENT_SECRET_FILE:-}
+      OIDC_ALLOWED_DOMAINS: ${OIDC_ALLOWED_DOMAINS:-}
+      OIDC_AUTO_PROVISION: ${OIDC_AUTO_PROVISION:-}
+      OIDC_PROVIDER_NAME: ${OIDC_PROVIDER_NAME:-}
+      OIDC_SCOPES: ${OIDC_SCOPES:-}
+      # SMTP — opcional. Sem ele, o reset de senha é feito pelo administrador.
+      SMTP_URL: ${SMTP_URL:-}
+      SMTP_URL_FILE: ${SMTP_URL_FILE:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      PASSWORD_RESET_TTL: ${PASSWORD_RESET_TTL:-}
+    ports:
+      - '${BIND_ADDR:-127.0.0.1}:${ADMIN_PORT:-3001}:3001'
+
+  mcp-public:
+    <<: *app-common
+    container_name: purple-skills-mcp-public
+    hostname: mcp-public.intranet.br
+    image: tmsoftbrasil/purple-skills-mcp-public:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/mcp-public/Dockerfile
+    environment:
+      <<: [*app-env, *rag-providers]
+      PORT: 3002
+      # O acesso a /mcp é decidido pelo MCP virtual padrão, escolhido no
+      # painel: não há variável de autenticação aqui.
+      #
+      # As três abaixo NÃO configuram nada e não têm efeito sobre o servidor.
+      # Estão listadas só para a trava de boot do mcp-public
+      # (`assertNoLegacyAuthEnv`) ENXERGAR o resíduo do .env de uma instalação
+      # <= beta.14 e recusar subir, em vez de abrir em silêncio o vMCP `public`
+      # que a migration 011 cria aberto
+      # (docs/09-mcp-padrao-e-skills-flutuantes.md, §3.4 e §3.5). Sem elas aqui
+      # o .env não chega ao container (ver o comentário do x-app-env) e a trava
+      # nunca dispara. Vazio conta como ausente: quem não as define não sente
+      # nada. Não as remova como "variável morta": foi assim que a trava ficou
+      # inerte da beta.15 à beta.22.
+      MCP_PUBLIC_AUTH: ${MCP_PUBLIC_AUTH:-}
+      MCP_PUBLIC_KEY: ${MCP_PUBLIC_KEY:-}
+      MCP_PUBLIC_KEY_FILE: ${MCP_PUBLIC_KEY_FILE:-}
+      # Base das URLs de download que as ferramentas devolvem. Vazio = deduzida
+      # de cada requisição (proto://host), o que funciona atrás do Traefik do
+      # override.
+      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
+      # Busca semântica: a consulta é embutida aqui mesmo. Sem chave para o
+      # driver que o banco escolheu, ou com `off`, a busca responde
+      # `mode: text` como sempre.
+      RAG_QUERY_TIMEOUT_MS: ${RAG_QUERY_TIMEOUT_MS:-}
+      # Nome que o cliente MCP vê no handshake (padrão `purple-skills`). A
+      # variável do .env é por SERVIÇO de propósito: o mcp-admin tem a sua, e um
+      # valor só para os dois deixaria dois servidores com o mesmo nome no
+      # mcp.json de quem conecta.
+      MCP_SERVER_NAME: ${MCP_PUBLIC_SERVER_NAME:-}
+      # Teto do corpo JSON. Não cabe no x-app-env: o padrão daqui é 1mb
+      # (argumento de ferramenta pública são alguns bytes) e o do admin é 48mb,
+      # e o bloco comum é compartilhado com quem nem lê a variável. O nome no
+      # .env é POR SERVIÇO, como o do MCP_SERVER_NAME acima: com um
+      # `MCP_JSON_LIMIT` só, quem subia o teto do admin para mandar .zip maior
+      # abria os mesmos megabytes à superfície anônima. Formato: número + kb|mb|gb
+      # (ou inteiro de bytes); valor fora disso derruba o boot.
+      MCP_JSON_LIMIT: ${MCP_PUBLIC_JSON_LIMIT:-}
+      # Requisições por minuto por IP (padrão 600; `0` desliga). Alto porque o
+      # cliente aqui é agente, que trabalha em rajada; quem chega com chave
+      # psv_ não gasta a cota do endereço.
+      MCP_RATE_LIMIT_MAX: ${MCP_RATE_LIMIT_MAX:-}
+      # Mensagens por lote JSON-RPC (padrão 20; acima disso, 400). Cada mensagem
+      # do lote gasta uma marca do limite acima; vale mesmo com ele em `0`.
+      MCP_MAX_BATCH: ${MCP_MAX_BATCH:-}
+      # Identidades stateless contabilizadas ao mesmo tempo (padrão 5000).
+      # Cheio, a requisição é atendida sem virar linha em mcp_sessions.
+      MCP_MAX_STATELESS_SESSIONS: ${MCP_MAX_STATELESS_SESSIONS:-}
+      # Teto do texto devolvido DENTRO da resposta (padrão 4 MiB), nas quatro
+      # leituras: get_skill, get_skill_file, prompts/get e resources/read. Acima
+      # dele a resposta passa a ser a URL de download.
+      MCP_MAX_FILE_TEXT_BYTES: ${MCP_MAX_FILE_TEXT_BYTES:-}
+    ports:
+      - '${BIND_ADDR:-127.0.0.1}:${MCP_PUBLIC_PORT:-3002}:3002'
+
+  mcp-admin:
+    <<: *app-common
+    container_name: purple-skills-mcp-admin
+    hostname: mcp-admin.intranet.br
+    image: tmsoftbrasil/purple-skills-mcp-admin:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/mcp-admin/Dockerfile
+    environment:
+      <<: *app-env
+      PORT: 3003
+      # Obrigatório, mas aceita a variante _FILE; a aplicação é quem valida.
+      MCP_ADMIN_TOKEN: ${MCP_ADMIN_TOKEN:-}
+      MCP_ADMIN_TOKEN_FILE: ${MCP_ADMIN_TOKEN_FILE:-}
+      MCP_MAX_ZIP_BASE64: ${MCP_MAX_ZIP_BASE64:-}
+      # Os pares do mcp-public, com os padrões próprios deste serviço:
+      # `purple-skills-admin` no nome e 48mb no corpo JSON (o set_files_bulk
+      # manda o .zip em base64). É por isso que nenhum dos dois cabe no
+      # x-app-env — lá um valor só apagaria a diferença.
+      MCP_SERVER_NAME: ${MCP_ADMIN_SERVER_NAME:-}
+      # `MCP_JSON_LIMIT` é o nome antigo, de quando um valor só ia para os dois
+      # MCPs: segue valendo AQUI, como queda — é o lado em que subir o teto tem
+      # uso —, e não chega mais ao mcp-public.
+      MCP_JSON_LIMIT: ${MCP_ADMIN_JSON_LIMIT:-${MCP_JSON_LIMIT:-}}
+      # Teto do texto devolvido DENTRO do resultado (get_file e o skillMd do
+      # get_skill; padrão 4 MiB). Aqui não há rota de download: acima dele o
+      # get_file recusa com tamanho e tipo e o get_skill omite o corpo. Sem a
+      # variável própria vale a do mcp-public — quem só quer leitura maior para o
+      # agente administrativo sobe esta, e a superfície anônima fica onde está.
+      MCP_MAX_FILE_TEXT_BYTES: ${MCP_ADMIN_MAX_FILE_TEXT_BYTES:-${MCP_MAX_FILE_TEXT_BYTES:-}}
+    ports:
+      - '${BIND_ADDR:-127.0.0.1}:${MCP_ADMIN_PORT:-3003}:3003'
+
+  # Indexador do RAG — sobe junto no `up -d`, como os demais serviços (decisão do
+  # mantenedor, desde a beta.22). Com `rag.driver=off`, que é o padrão, ele só
+  # publica o estado e não fala com provedor nenhum: o que liga o envio de
+  # conteúdo a terceiros é o driver escolhido no painel, mais a chave no `.env`.
+  #
+  # O `profiles` abaixo fica comentado de propósito. Descomentado, o indexador
+  # volta a ser opt-in de dois passos e só sobe com
+  #
+  #   docker compose --profile rag up -d indexer
+  #
+  # Ele não abre porta e não tem healthcheck HTTP: quem diz se está vivo é
+  # `rag.indexer.status`, regravado a cada ciclo e mostrado no painel.
+  #
+  # Pode subir ANTES do `migrate`: enquanto as tabelas `rag_*` não existirem ele
+  # espera, sem cair. Sem chave para o driver escolhido no painel, refatia as
+  # skills e não embute nada.
+  indexer:
+    <<: *app-common
+    #profiles: [rag]
+    image: tmsoftbrasil/purple-skills-indexer:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/indexer/Dockerfile
+    environment:
+      # As chaves só existem aqui e nos dois que consultam; o painel nunca as vê.
+      <<: [*app-env, *rag-providers]
+      RAG_INDEX_INTERVAL_SECONDS: ${RAG_INDEX_INTERVAL_SECONDS:-}
+      RAG_INDEX_TIMEOUT_MS: ${RAG_INDEX_TIMEOUT_MS:-}
+
+  # Inspector oficial do MCP — ferramenta de depuração, parte oficial da
+  # stack: sobe junto no `up -d` do dia a dia, como os demais serviços.
+  #
+  # Abra http://localhost:6274 (a porta de INSPECTOR_PORT) e aponte para os
+  # servidores pelo NOME do serviço na rede `internal`. Quem abre a conexão é o
+  # backend do inspector, de dentro do container — `localhost` ali é o próprio
+  # inspector, não o seu host:
+  #
+  #   http://mcp-public:3002/mcp    (o MCP virtual padrão; /sse para o transporte antigo)
+  #   http://mcp-admin:3003/mcp     + header `Authorization: Bearer $MCP_ADMIN_TOKEN`
+  #
+  # A versão fixada abaixo é a v2 (2.7.0). O proxy separado da 6277 e a
+  # `SERVER_PORT` do v1 não existem mais: UI e backend vivem juntos na 6274, que
+  # é a porta da própria imagem (CLIENT_PORT, EXPOSE e healthcheck dela).
+  mcp-inspector:
+    # Versão concreta, e não `latest`: esta é a ÚNICA imagem da stack que o
+    # projeto não constrói, ela roda sem autenticação (DANGEROUSLY_OMIT_AUTH,
+    # abaixo) e alcança o mcp-admin pela rede `internal`. Com `latest` ela
+    # trocava de conteúdo sem ninguém ver. Subir de versão é editar aqui (ou
+    # INSPECTOR_TAG no .env), de propósito.
+    image: ghcr.io/modelcontextprotocol/inspector:${INSPECTOR_TAG:-2.7.0}
+    # `missing` (o padrão do compose): baixa quando falta e só. O `always` de
+    # antes repetia o `docker pull` do script original e, somado a `latest`,
+    # rebaixava a imagem da internet a cada `up`.
+    pull_policy: missing
+    restart: unless-stopped
+    hostname: mcp-inspector.intranet.br
+    container_name: purple-skills-mcp-inspector
+    networks: [internal]
+    # Tetos de memória do script original. O inspector guarda em memória tudo
+    # o que trafega na sessão; um servidor tagarela não deve derrubar o host.
+    mem_limit: 1g
+    memswap_limit: 1g
+    shm_size: 1g
+    environment:
+      # `HOST`, `CLIENT_PORT` e `MCP_AUTO_OPEN_ENABLED` já vêm assim na imagem;
+      # ficam explícitos porque a allow-list de origens e a CSP do sandbox são
+      # derivadas da CLIENT_PORT — ela precisa ser fixa (é também a porta do
+      # EXPOSE e do healthcheck da imagem), então remapeie só no host, com
+      # INSPECTOR_PORT.
+      HOST: 0.0.0.0
+      CLIENT_PORT: '6274'
+      MCP_AUTO_OPEN_ENABLED: 'false'
+      # Origem do NAVEGADOR (a URL que você abre), não o endereço dos MCPs. A
+      # lista SUBSTITUI a padrão e cada item precisa do esquema; por isso ela
+      # acompanha a INSPECTOR_PORT. Atrás de um proxy, acrescente a origem dele.
+      # A chave PRECISA de valor: sem ele o compose a resolve do ambiente do
+      # host e, ausente ali, ela não chega ao container — era o que fazia de
+      # INSPECTOR_ALLOWED_ORIGINS uma variável morta.
+      ALLOWED_ORIGINS: ${INSPECTOR_ALLOWED_ORIGINS:-http://localhost:${INSPECTOR_PORT:-6274},http://127.0.0.1:${INSPECTOR_PORT:-6274}}
+      # Inspector sem autenticação: aceitável porque a porta fica no loopback
+      # (ver `ports` abaixo), e não mais por confiança no BIND_ADDR global.
+      # Quem precisa da UI acessível de outra máquina muda as duas coisas
+      # juntas — o bind e isto aqui: INSPECTOR_OMIT_AUTH=false liga a
+      # autenticação do próprio inspector.
+      DANGEROUSLY_OMIT_AUTH: '${INSPECTOR_OMIT_AUTH:-true}'
+      # Token da API do inspector, exigido quando a autenticação está ligada
+      # (nome da v2; na v1 era MCP_PROXY_AUTH_TOKEN, ainda aceito como
+      # obsoleto). Ignorado enquanto DANGEROUSLY_OMIT_AUTH for 'true'.
+      MCP_INSPECTOR_API_TOKEN: ${INSPECTOR_API_TOKEN:-}
+      # Sem chaveiro do SO dentro do container, o inspector cai para memória e
+      # avisa em vermelho no log. Escolher explicitamente cala o aviso: o token
+      # do mcp-admin digitado na UI vive só enquanto o container viver (o
+      # catálogo de servidores, em /home/node/.mcp-inspector, some no recreate).
+      MCP_INSPECTOR_SECRET_STORE: ${INSPECTOR_SECRET_STORE:-memory}
+    ports:
+      # Endereço próprio, de propósito: o BIND_ADDR global publica o site, o
+      # painel e os dois MCPs de uma vez, e arrastava com eles o único serviço
+      # sem autenticação. (O Postgres também saiu do BIND_ADDR, na beta.22: tem
+      # o POSTGRES_BIND_ADDR, em database/docker-compose.yml.) Aqui o padrão é o
+      # loopback, e sair dele é decisão deliberada (e acompanhada de
+      # INSPECTOR_OMIT_AUTH=false).
+      - '${INSPECTOR_BIND_ADDR:-127.0.0.1}:${INSPECTOR_PORT:-6274}:6274'
+      # A aba "MCP Apps" serve um sandbox em 6275/6278. Publique se for usá-la.
+      # - '${INSPECTOR_BIND_ADDR:-127.0.0.1}:6275:6275'
+      # - '${INSPECTOR_BIND_ADDR:-127.0.0.1}:6278:6278'
+
+networks:
+  internal:
+    driver: bridge
